@@ -187,8 +187,14 @@ A opcao `[7] Criar usuarios no banco` baixa e executa
   `DEFAULT_SCHEMA=dbo`.
 - Apenas quando o login esta ausente pede uma nova senha uma unica vez
   (sem publicar senha fixa no repositorio publico).
+- Se o usuario `maxdata` ja existir com SID diferente do login, verifica se
+  se trata de um **usuario orfao**. Se nao houver outro login ativo associado
+  ao SID antigo, nem outro usuario usando o SID do login de destino, solicita
+  confirmacao antes de executar `ALTER USER [maxdata] WITH LOGIN = [maxdata]`.
+- Nao modifica usuarios contidos, de tipo divergente ou vinculados a outros
+  logins ativos. Confere o SID depois da criacao ou do remapeamento.
 - Exibe uma linha por instancia: `CONCLUIDO`, `JA EXISTIA` ou `FALHA`.
-  Nao redefine senhas nem altera um usuario ja mapeado a outro login.
+  Nao redefine senhas, nao remove usuarios e nao modifica outros bancos.
 
 **Importante:** a rotina da permissao `sysadmin` concede controle integral da
 instancia. Use somente com autorizacao. Nao modifica todos os bancos
