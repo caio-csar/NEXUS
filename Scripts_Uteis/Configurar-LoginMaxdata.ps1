@@ -120,6 +120,64 @@ function Get-SenhaTextoNexusSql {
     finally { [Runtime.InteropServices.Marshal]::ZeroFreeBSTR($bstr) }
 }
 
+# Cria usuario ausente ou corrige SID orfao com checagens explicitas.
+# Nao altera usuario pertencente a outro login ativo, contido ou de tipo divergente.
+function Ensure-UsuarioMaxdataNexusSql {
+    param([System.Data.SqlClient.SqlConnection]$Conexao)
+
+    $existe = [int](Invoke-NexusSql -Conexao $Conexao -Scalar -Sql "SELECT COUNT(1) FROM sys.database_principals WHERE name = N'maxdata'")
+    $mapeado = [int](Invoke-NexusSql -Conexao $Conexao -Scalar -Sql "SELECT COUNT(1) FROM sys.database_principals WHERE name = N'maxdata' AND sid = SUSER_SID(N'maxdata')")
+
+    if ($existe -eq 0) {
+        $outroUsuario = [int](Invoke-NexusSql -Conexao $Conexao -Scalar -Sql "SELECT COUNT(1) FROM sys.database_principals WHERE name <> N'maxdata' AND sid = SUSER_SID(N'maxdata')")
+        if ($outroUsuario -gt 0) {
+            throw 'Login maxdata ja esta associado a outro usuario neste banco. Nenhuma alteracao feita.'
+        }
+        Invoke-NexusSql -Conexao $Conexao -Sql 'CREATE USER [maxdata] FOR LOGIN [maxdata] WITH DEFAULT_SCHEMA = [dbo]'
+        $verificar = [int](Invoke-NexusSql -Conexao $Conexao -Scalar -Sql "SELECT COUNT(1) FROM sys.database_principals WHERE name = N'maxdata' AND sid = SUSER_SID(N'maxdata')")
+        if ($verificar -ne 1) { throw 'Usuario criado, mas o mapeamento nao foi confirmado.' }
+        return 'CRIADO'
+    }
+
+    if ($mapeado -eq 1) { return 'JA_EXISTIA' }
+
+    $tipo = [string](Invoke-NexusSql -Conexao $Conexao -Scalar -Sql @'
+SELECT type_desc + N'|' + authentication_type_desc
+FROM sys.database_principals WHERE name = N'maxdata'
+'@)
+    if ($tipo -ne 'SQL_USER|INSTANCE') {
+        throw "Usuario maxdata existente nao pode ser remapeado automaticamente (tipo $tipo)."
+    }
+
+    # Se o SID antigo pertence a outro login real, o usuario nao e orfao.
+    $loginAnterior = [string](Invoke-NexusSql -Conexao $Conexao -Scalar -Sql @'
+SELECT TOP (1) sp.name
+FROM sys.database_principals AS dp
+JOIN sys.server_principals AS sp ON dp.sid = sp.sid
+WHERE dp.name = N'maxdata' AND sp.name <> N'maxdata'
+'@)
+    if (-not [string]::IsNullOrWhiteSpace($loginAnterior)) {
+        throw "Usuario maxdata ja pertence ao login ativo '$loginAnterior'. Nao foi alterado."
+    }
+
+    # O novo login pode ja estar associado a outro usuario no banco.
+    $outroUsuario = [int](Invoke-NexusSql -Conexao $Conexao -Scalar -Sql "SELECT COUNT(1) FROM sys.database_principals WHERE name <> N'maxdata' AND sid = SUSER_SID(N'maxdata')")
+    if ($outroUsuario -gt 0) {
+        throw 'Login maxdata ja esta associado a outro usuario neste banco. Nenhuma alteracao feita.'
+    }
+
+    Write-Host 'Usuario maxdata orfao encontrado (SID diferente do login).' -ForegroundColor Yellow
+    $resposta = (Read-Host 'Corrigir o vinculo deste usuario com o login maxdata? (S/N)').Trim().ToUpperInvariant()
+    if ($resposta -ne 'S') {
+        throw 'Remapeamento cancelado. Usuario existente foi preservado.'
+    }
+
+    Invoke-NexusSql -Conexao $Conexao -Sql 'ALTER USER [maxdata] WITH LOGIN = [maxdata]'
+    $verificar = [int](Invoke-NexusSql -Conexao $Conexao -Scalar -Sql "SELECT COUNT(1) FROM sys.database_principals WHERE name = N'maxdata' AND sid = SUSER_SID(N'maxdata')")
+    if ($verificar -ne 1) { throw 'Remapeamento executado, mas o novo SID nao foi confirmado.' }
+    return 'REMAPEADO'
+}
+
 $senhaNova = $null
 $sucessos = 0
 $falhas = 0
@@ -184,16 +242,10 @@ WHERE p.name = @Role AND m.name = N'maxdata'
             }
 
             $conexao.ChangeDatabase($banco)
-            $usuarioExiste = [int](Invoke-NexusSql -Conexao $conexao -Scalar -Sql "SELECT COUNT(1) FROM sys.database_principals WHERE name = N'maxdata'")
-            $usuarioMapeado = [int](Invoke-NexusSql -Conexao $conexao -Scalar -Sql "SELECT COUNT(1) FROM sys.database_principals WHERE name = N'maxdata' AND sid = SUSER_SID(N'maxdata')")
-            if ($usuarioExiste -eq 0) {
-                $outroMapeamento = [int](Invoke-NexusSql -Conexao $conexao -Scalar -Sql "SELECT COUNT(1) FROM sys.database_principals WHERE sid = SUSER_SID(N'maxdata')")
-                if ($outroMapeamento -gt 0) { throw 'Login maxdata ja mapeado a outro usuario neste banco.' }
-                Invoke-NexusSql -Conexao $conexao -Sql 'CREATE USER [maxdata] FOR LOGIN [maxdata] WITH DEFAULT_SCHEMA = [dbo]'
-                $criados++
-            }
-            elseif ($usuarioMapeado -ne 1) {
-                throw 'Usuario maxdata ja existe, mas mapeado a outro login.'
+            $statusUsuario = Ensure-UsuarioMaxdataNexusSql -Conexao $conexao
+            if ($statusUsuario -eq 'CRIADO' -or $statusUsuario -eq 'REMAPEADO') { $criados++ }
+            if ($statusUsuario -eq 'REMAPEADO') {
+                Write-Host "[$instancia | $banco] Usuario maxdata REMAPEADO com sucesso." -ForegroundColor Green
             }
 
             if ($criados -eq 0) {
